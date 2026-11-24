@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+RSS 自动追番 -> PikPak 云下载
+
+流程:拉取 RSS(蜜柑 MyBangumi / 单番 RSS / DMHY 等) -> 找出未处理的新条目
+     -> 取磁链(条目自带磁链则直接用;否则下载 .torrent 计算 infohash 生成磁链)
+     -> 调用官方 PikPak CLI `pikpak task add` 建云下载任务
+     -> 把已处理条目写入 seen.json 去重(由 GitHub Actions 回写仓库)
+
+环境变量:
+  PIKPAK_TOKEN        PikPak PAT(必填,官方 CLI 通过此环境变量认证)
+  RSS_URL             RSS 订阅链接(必填)
+  PIKPAK_FOLDER_ID    目标文件夹 ID(可选,优先于文件夹名)
+  PIKPAK_FOLDER_NAME  目标文件夹名(可选,脚本会在网盘根目录按名查找)
+  MAX_NEW_PER_RUN     单次运行最多新建任务数,默认 10(防首次配置错误时刷屏)
+  ADD_LATEST_ON_FIRST_RUN  首次运行(无 seen.json)时是否顺带把最新一集存入,默认 1;
+                           其余已有条目只登记为已处理,不会补存旧集
+  DRY_RUN             =1 时只打印将要执行的动作,不真正建任务(本地/手动测试用)
+
+仅使用 Python 标准库,无第三方依赖。
+"""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+RSS_URL = os.environ.get("RSS_URL", "").strip()
+FOLDER_ID = os.environ.get("PIKPAK_FOLDER_ID", "").strip()
+FOLDER_NAME = os.environ.get("PIKPAK_FOLDER_NAME", "").strip()
+STATE_PATH = os.environ.get("STATE_PATH", "seen.json")
+MAX_NEW = int(os.environ.get("MAX_NEW_PER_RUN", "10") or "10")
+ADD_LATEST_FIRST = os.environ.get("ADD_LATEST_ON_FIRST_RUN", "1") != "0"
+DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) pikpak-auto-rss/1.0"
+
+MAGNET_RE = re.compile(r"magnet:\?xt=urn:btih:[^\"'\s<>]+", re.I)
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def http_get(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+# ---------------- bencode / torrent -> magnet ----------------
+
+def _bdecode(data, i):
+    c = data[i:i + 1]
+    if c == b"i":
+        j = data.index(b"e", i)
+        return int(data[i + 1:j]), j + 1
+    if c == b"l":
+        i += 1
+        out = []
+        while data[i:i + 1] != b"e":
+            v, i = _bdecode(data, i)
+            out.append(v)
+        return out, i + 1
+    if c == b"d":
+        i += 1
+        out = {}
+        while data[i:i + 1] != b"e":
+            k, i = _bdecode(data, i)
+            v, i = _bdecode(data, i)
+            out[k] = v
+        return out, i + 1
+    if c.isdigit():
+        j = data.index(b":", i)
+        n = int(data[i:j])
+        return data[j + 1:j + 1 + n], j + 1 + n
+    raise ValueError("invalid bencode at %d" % i)
+
+
+def torrent_infohash(data):
+    """返回种子 info 字典的 SHA1(btih,十六进制小写)。"""
+    if data[0:1] != b"d":
+        raise ValueError("not a torrent file")
+    i = 1
+    while data[i:i + 1] != b"e":
+        key, i = _bdecode(data, i)
+        start = i
+        _, i = _bdecode(data, i)
+        if key == b"info":
+            return hashlib.sha1(data[start:i]).hexdigest()
+    raise ValueError("info dict not found")
+
+
+# ---------------- RSS ----------------
+
+def fetch_items():
+    raw = http_get(RSS_URL)
+    root = ET.fromstring(raw)
+    items = []
+    for it in root.iter("item"):
+        title = (it.findtext("title") or "").strip()
+        link = (it.findtext("link") or "").strip()
+        guid = (it.findtext("guid") or link or title).strip()
+        desc = it.findtext("description") or ""
+        enc = it.find("enclosure")
+        enc_url = (enc.get("url") or "").strip() if enc is not None else ""
+        magnet = ""
+        m = MAGNET_RE.search(desc) or MAGNET_RE.search(link)
+        if m:
+            magnet = m.group(0).rstrip(".,;)")
+        items.append({
+            "title": title,
+            "link": link,
+            "guid": guid,
+            "enclosure": enc_url,
+            "magnet": magnet,
+        })
+    return items
+
+
+def item_magnet(item):
+    """返回 (infohash_or_key, magnet)。优先用条目自带磁链,否则下载种子转换。"""
+    if item["magnet"]:
+        m = re.search(r"btih:([A-Za-z0-9]+)", item["magnet"])
+        key = ("btih:" + m.group(1).lower()) if m else item["guid"]
+        return key, item["magnet"]
+    if item["enclosure"]:
+        tb = http_get(item["enclosure"])
+        ih = torrent_infohash(tb)
+        magnet = "magnet:?xt=urn:btih:%s&dn=%s" % (
+            ih, urllib.parse.quote(item["title"]))
+        return "btih:" + ih, magnet
+    raise ValueError("条目既无磁链也无种子链接: %s" % item["title"])
+
+
+# ---------------- PikPak CLI ----------------
+
+def run_cli(args):
+    return subprocess.run(["pikpak"] + args, capture_output=True, text=True)
+
+
+def check_auth():
+    r = run_cli(["auth", "status", "-F", "json"])
+    if r.returncode != 0:
+        raise RuntimeError("PikPak 认证失败,请检查 PIKPAK_TOKEN 是否正确/已过期:\n"
+                           + (r.stderr or r.stdout))
+    log("PikPak 认证 OK")
+
+
+def _walk_dicts(node, out):
+    if isinstance(node, dict):
+        out.append(node)
+        for v in node.values():
+            _walk_dicts(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            _walk_dicts(v, out)
+
+
+def resolve_folder_id():
+    if FOLDER_ID:
+        return FOLDER_ID
+    if not FOLDER_NAME:
+        return ""
+    r = run_cli(["ls", "--type", "folder", "-l", "200", "-F", "json"])
+    if r.returncode != 0:
+        raise RuntimeError("列目录失败:\n" + (r.stderr or r.stdout))
+    try:
+        data = json.loads(r.stdout)
+    except Exception:
+        raise RuntimeError("无法解析 pikpak ls 输出:\n" + r.stdout[:500])
+    dicts = []
+    _walk_dicts(data, dicts)
+    names = []
+    for d in dicts:
+        name = d.get("name") or d.get("file_name")
+        fid = d.get("id") or d.get("file_id")
+        if name and fid:
+            names.append(name)
+            if name == FOLDER_NAME:
+                log("目标文件夹: %s (id=%s)" % (name, fid))
+                return fid
+    raise RuntimeError("根目录下找不到文件夹「%s」。现有文件夹: %s"
+                       % (FOLDER_NAME, ", ".join(names) or "(无)"))
+
+
+def add_task(magnet, parent_id):
+    args = ["task", "add", magnet, "-F", "json"]
+    if parent_id:
+        args += ["-p", parent_id]
+    if DRY_RUN:
+        log("[DRY_RUN] pikpak " + " ".join(args))
+        return
+    r = run_cli(args)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout).strip())
+
+
+# ---------------- state ----------------
+
+def load_state():
+    if not os.path.exists(STATE_PATH):
+        return None
+    with open(STATE_PATH, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return set(data.get("seen", []))
+
+
+def save_state(seen):
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump({"seen": sorted(seen)[-2000:]}, f, ensure_ascii=False, indent=1)
+
+
+# ---------------- main ----------------
+
+def main():
+    if not RSS_URL:
+        log("缺少环境变量 RSS_URL")
+        return 1
+    if not os.environ.get("PIKPAK_TOKEN") and not DRY_RUN:
+        log("缺少环境变量 PIKPAK_TOKEN")
+        return 1
+    if not DRY_RUN:
+        check_auth()
+    parent_id = resolve_folder_id() if not DRY_RUN else (FOLDER_ID or "")
+
+    items = fetch_items()
+    if not items:
+        log("RSS 没有条目,结束")
+        return 0
+    log("RSS 条目数: %d" % len(items))
+
+    seen = load_state()
+    first_run = seen is None
+    if first_run:
+        seen = set()
+        log("首次运行:登记现有条目为已处理(不补存旧集)")
+
+    # 以 guid 为主键去重;处理顺序从旧到新
+    new_items = [it for it in items if it["guid"] not in seen]
+    if first_run and ADD_LATEST_FIRST and new_items:
+        to_add = new_items[:1]          # 只顺带存最新一集
+        for it in new_items[1:]:
+            seen.add(it["guid"])
+    elif first_run:
+        to_add = []
+        for it in new_items:
+            seen.add(it["guid"])
+    else:
+        to_add = list(reversed(new_items))
+    if len(to_add) > MAX_NEW:
+        log("新条目 %d 个,超过单次上限 %d,本次只处理最早的 %d 个,其余下次继续"
+            % (len(to_add), MAX_NEW, MAX_NEW))
+        overflow = to_add[MAX_NEW:]
+        to_add = to_add[:MAX_NEW]
+    else:
+        overflow = []
+
+    added, failed = 0, 0
+    for it in to_add:
+        try:
+            key, magnet = item_magnet(it)
+            if key in seen:
+                seen.add(it["guid"])
+                continue
+            add_task(magnet, parent_id)
+            seen.add(it["guid"])
+            seen.add(key)
+            added += 1
+            log("已建任务: %s" % it["title"])
+            save_state(seen)
+            time.sleep(2)
+        except Exception as e:
+            failed += 1
+            log("失败(下次重试): %s -> %s" % (it["title"], e))
+    for it in overflow:
+        pass  # 留待下次运行处理,不登记
+    save_state(seen)
+    log("完成:新建 %d,失败 %d" % (added, failed))
+    return 0 if failed == 0 else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
