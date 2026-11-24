@@ -7,6 +7,7 @@ RSS 自动追番 -> PikPak 云下载
      -> 取磁链(条目自带磁链则直接用;否则下载 .torrent 计算 infohash 生成磁链)
      -> 调用官方 PikPak CLI `pikpak task add` 建云下载任务
      -> 把已处理条目写入 seen.json 去重(由 GitHub Actions 回写仓库)
+     -> 每轮结束清理「本脚本自建任务」的已完成/已失败记录(只删记录不删文件)
 
 环境变量:
   PIKPAK_TOKEN        PikPak PAT(必填,官方 CLI 通过此环境变量认证)
@@ -17,6 +18,9 @@ RSS 自动追番 -> PikPak 云下载
   ADD_LATEST_ON_FIRST_RUN  首次运行(无 seen.json)时是否顺带把最新一集存入,默认 1;
                            其余已有条目只登记为已处理,不会补存旧集
   DRY_RUN             =1 时只打印将要执行的动作,不真正建任务(本地/手动测试用)
+  CLEAN_TASK_HISTORY  每轮结束清理本脚本自建任务的已完成/已失败记录,默认开;
+                      设为 0 关闭。清理范围严格限定为脚本自己登记在 seen.json
+                      里的任务 ID——手动添加或他人添加的记录绝不会被删。
 
 仅使用 Python 标准库,无第三方依赖。
 """
@@ -39,6 +43,7 @@ STATE_PATH = os.environ.get("STATE_PATH", "seen.json")
 MAX_NEW = int(os.environ.get("MAX_NEW_PER_RUN", "10") or "10")
 ADD_LATEST_FIRST = os.environ.get("ADD_LATEST_ON_FIRST_RUN", "1") != "0"
 DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
+CLEAN_HISTORY = (os.environ.get("CLEAN_TASK_HISTORY", "1").strip() or "1") != "0"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) pikpak-auto-rss/1.0"
 
 MAGNET_RE = re.compile(r"magnet:\?xt=urn:btih:[^\"'\s<>]+", re.I)
@@ -190,31 +195,113 @@ def resolve_folder_id():
                        % (FOLDER_NAME, ", ".join(names) or "(无)"))
 
 
+def _parse_task_id(text):
+    """从 task add 的 JSON 输出里提取任务 ID;提取不到返回空串(该任务不纳入清理)。"""
+    try:
+        data = json.loads(text)
+    except Exception:
+        return ""
+    dicts = []
+    _walk_dicts(data, dicts)
+    for d in dicts:
+        if d.get("task_id"):
+            return str(d["task_id"])
+    for d in dicts:
+        if d.get("id") and (d.get("file_name") or d.get("name")):
+            return str(d["id"])
+    return ""
+
+
 def add_task(magnet, parent_id):
+    """建云下载任务,返回任务 ID(可能为空串)。"""
     args = ["task", "add", magnet, "-F", "json"]
     if parent_id:
         args += ["-p", parent_id]
     if DRY_RUN:
         log("[DRY_RUN] pikpak " + " ".join(args))
-        return
+        return ""
     r = run_cli(args)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout).strip())
+    return _parse_task_id(r.stdout)
+
+
+def _task_phase(d):
+    for k in ("phase", "status", "state"):
+        v = d.get(k)
+        if isinstance(v, str) and v:
+            return v.lower()
+    return ""
+
+
+def _list_task_ids(phases, want):
+    """按状态分组列出任务,返回 {task_id: phase}。want 为 phase 关键词元组,
+    返回结果会按任务自带的状态字段再核一遍(字段缺失时以筛选结果为准)。"""
+    found = {}
+    token = ""
+    for _ in range(10):  # 最多 10 页 x 100 条,防异常情况下无限翻页
+        args = ["task", "ls", "-s", phases, "-l", "100", "-F", "json"]
+        if token:
+            args += ["--token", token]
+        r = run_cli(args)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout).strip())
+        data = json.loads(r.stdout)
+        tasks = data.get("tasks") if isinstance(data, dict) else data
+        if not isinstance(tasks, list):
+            tasks = []
+        for t in tasks:
+            if not isinstance(t, dict):
+                continue
+            tid = t.get("id") or t.get("task_id")
+            if not tid:
+                continue
+            phase = _task_phase(t)
+            if phase and not any(s in phase for s in want):
+                continue  # 状态对不上筛选意图,跳过(宁可少删,不可误删)
+            found[str(tid)] = phase
+        token = data.get("next_page_token") if isinstance(data, dict) else ""
+        if not token:
+            break
+    return found
+
+
+def cleanup_task_history(tracked_ids):
+    """只清理 tracked_ids(本脚本自建并登记的任务)中已完成/已失败的记录。
+
+    只删记录,绝不删文件(task rm 不带 --delete-files)。
+    返回 (删除条数, 仍在进行中因而保留登记的任务 ID 列表)。
+    登记中但在任务列表里已不存在的 ID 视为记录已被移除,静默丢弃。
+    """
+    if not tracked_ids:
+        return 0, []
+    done = _list_task_ids("complete,error", ("complete", "error", "fail"))
+    active = _list_task_ids("pending,running", ("pending", "running"))
+    targets = [tid for tid in tracked_ids if tid in done]
+    for i in range(0, len(targets), 50):
+        chunk = targets[i:i + 50]
+        rr = run_cli(["task", "rm"] + chunk)
+        if rr.returncode != 0:
+            raise RuntimeError((rr.stderr or rr.stdout).strip())
+    remaining = [tid for tid in tracked_ids if tid in active]
+    return len(targets), remaining
 
 
 # ---------------- state ----------------
 
 def load_state():
+    """返回 (seen_set, tracked_task_ids);状态文件不存在时返回 None。"""
     if not os.path.exists(STATE_PATH):
         return None
     with open(STATE_PATH, "r", encoding="utf-8") as f:
         data = json.load(f)
-    return set(data.get("seen", []))
+    return set(data.get("seen", [])), list(data.get("tasks", []))
 
 
-def save_state(seen):
+def save_state(seen, tasks):
     with open(STATE_PATH, "w", encoding="utf-8") as f:
-        json.dump({"seen": sorted(seen)[-2000:]}, f, ensure_ascii=False, indent=1)
+        json.dump({"seen": sorted(seen)[-2000:], "tasks": list(tasks)[-500:]},
+                  f, ensure_ascii=False, indent=1)
 
 
 # ---------------- main ----------------
@@ -236,11 +323,13 @@ def main():
         return 0
     log("RSS 条目数: %d" % len(items))
 
-    seen = load_state()
-    first_run = seen is None
+    state = load_state()
+    first_run = state is None
     if first_run:
-        seen = set()
+        seen, pending_tasks = set(), []
         log("首次运行:登记现有条目为已处理(不补存旧集)")
+    else:
+        seen, pending_tasks = state
 
     # 以 guid 为主键去重;处理顺序从旧到新
     new_items = [it for it in items if it["guid"] not in seen]
@@ -269,20 +358,34 @@ def main():
             if key in seen:
                 seen.add(it["guid"])
                 continue
-            add_task(magnet, parent_id)
+            tid = add_task(magnet, parent_id)
+            if tid:
+                pending_tasks.append(tid)
             seen.add(it["guid"])
             seen.add(key)
             added += 1
             log("已建任务: %s" % it["title"])
-            save_state(seen)
+            save_state(seen, pending_tasks)
             time.sleep(2)
         except Exception as e:
             failed += 1
             log("失败(下次重试): %s -> %s" % (it["title"], e))
     for it in overflow:
         pass  # 留待下次运行处理,不登记
-    save_state(seen)
+    save_state(seen, pending_tasks)
     log("完成:新建 %d,失败 %d" % (added, failed))
+    if CLEAN_HISTORY and not DRY_RUN:
+        try:
+            n, remaining = cleanup_task_history(pending_tasks)
+            if remaining != pending_tasks:
+                pending_tasks = remaining
+                save_state(seen, pending_tasks)
+            if n:
+                log("已清理自建任务记录: %d 条(只删记录,文件保留)" % n)
+            else:
+                log("自建任务记录无需清理")
+        except Exception as e:
+            log("清理任务记录失败(不影响追番,下次重试): %s" % e)
     return 0 if failed == 0 else 2
 
 
