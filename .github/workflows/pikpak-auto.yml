@@ -1,0 +1,46 @@
+name: pikpak-auto
+
+# 每小时整点后 23 分运行一次(避开整点拥堵,GitHub 定时本身也可能延迟几分钟,属正常)
+# 也可在 Actions 页面手动点 "Run workflow" 立即触发一次
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+# 需要写权限把 seen.json(去重记录)提交回仓库
+permissions:
+  contents: write
+
+concurrency: pikpak-auto
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install PikPak CLI
+        run: |
+          curl -fsSL https://download.mypikpak.com/cli/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Run auto-save script
+        env:
+          PIKPAK_TOKEN: ${{ secrets.PIKPAK_TOKEN }}
+          RSS_URL: ${{ secrets.RSS_URL }}
+          PIKPAK_FOLDER_ID: ${{ secrets.PIKPAK_FOLDER_ID }}
+          PIKPAK_FOLDER_NAME: ${{ vars.PIKPAK_FOLDER_NAME }}
+        run: python3 pikpak_auto.py
+
+      - name: Commit state (seen.json)
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if [ -f seen.json ]; then
+            git add seen.json
+            git diff --cached --quiet || git commit -m "chore: update seen state"
+            git push || true
+          fi
