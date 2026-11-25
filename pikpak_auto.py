@@ -21,12 +21,6 @@ RSS 自动追番 -> PikPak 云下载
   CLEAN_TASK_HISTORY  每轮结束清理本脚本自建任务的已完成/已失败记录,默认开;
                       设为 0 关闭。清理范围严格限定为脚本自己登记在 seen.json
                       里的任务 ID——手动添加或他人添加的记录绝不会被删。
-  RENAME_CLOUD        建完任务后等待其完成,把目标文件夹里新增的文件在云端
-                      标准化改名(去字幕组标签、补 SxxEyy、剧名季度标记转季号),
-                      默认开;设为 0 关闭。改名只改名称不改文件 ID,不影响去重
-                      与任务记录清理;解析不出的文件名保持原样。
-  RENAME_WAIT_SEC     等待本轮任务完成的最长秒数,默认 480;超时的任务跳过
-                      改名(文件保留原名,本地下载时仍会按标准名归档)。
 
 仅使用 Python 标准库,无第三方依赖。
 """
@@ -50,8 +44,6 @@ MAX_NEW = int(os.environ.get("MAX_NEW_PER_RUN", "10") or "10")
 ADD_LATEST_FIRST = os.environ.get("ADD_LATEST_ON_FIRST_RUN", "1") != "0"
 DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
 CLEAN_HISTORY = (os.environ.get("CLEAN_TASK_HISTORY", "1").strip() or "1") != "0"
-RENAME_CLOUD = os.environ.get("RENAME_CLOUD", "1").strip() != "0"
-RENAME_WAIT_SEC = int(os.environ.get("RENAME_WAIT_SEC", "480") or "480")
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) pikpak-auto-rss/1.0"
 
 MAGNET_RE = re.compile(r"magnet:\?xt=urn:btih:[^\"'\s<>]+", re.I)
@@ -295,125 +287,6 @@ def cleanup_task_history(tracked_ids):
     return len(targets), remaining
 
 
-# ---------------- 云端标准化改名 ----------------
-
-_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
-              "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
-
-
-def _strip_season_marker(series, explicit_season):
-    """处理剧名自带的季度标记(第N季 / Season N):标记从剧名中去掉;
-    返回 (剧名, 季号)——季号仅在文件名没有显式 Sxx 时采用,否则为 None。"""
-    season = None
-    m = re.search(r"\bSeason\s*(\d{1,2})\b", series, re.I)
-    if m:
-        season = int(m.group(1))
-        series = (series[:m.start()] + series[m.end():]).strip()
-    m = re.search(r"第([0-9一二三四五六七八九十]+)季", series)
-    if m:
-        tok = m.group(1)
-        n = int(tok) if tok.isdigit() else _CN_DIGITS.get(tok)
-        if n:
-            season = n
-            series = (series[:m.start()] + series[m.end():]).strip()
-    series = re.sub(r"\s+", " ", series).strip()
-    return series, (None if explicit_season else season)
-
-
-def standardize_name(name):
-    """把字幕组文件名标准化为「剧名 - SxxEyy<其余标签>.ext」:
-    去掉开头的 [字幕组] 标签与剧名里的季度标记;只有集号时补 S01。
-    已是标准形或解析不出时返回 None(不改名)。本地同步脚本用同一套规则。"""
-    base, dot, ext = name.rpartition(".")
-    if not dot or not ext or len(ext) > 5:
-        return None
-    season = None
-    m = re.match(r"^(?:\[[^\]]*\]\s*)?(.+?)\s+-\s+S(\d{1,2})E(\d{1,3})(.*)$",
-                 base, re.I)
-    if m:
-        series, season, ep, rest = (m.group(1), int(m.group(2)),
-                                    int(m.group(3)), m.group(4))
-        explicit = True
-    else:
-        m = re.match(r"^(?:\[[^\]]*\]\s*)?(.+?)\s+-\s+(\d{1,4})((?:\s|_|\[).*)?$",
-                     base)
-        if not m:
-            return None
-        series, ep, rest = m.group(1), int(m.group(2)), (m.group(3) or "")
-        if 1900 <= ep <= 2099:
-            return None  # 更像年份(如电影名 - 2024),不当集号处理
-        explicit = False
-    series, marker_season = _strip_season_marker(series, explicit)
-    if season is None:
-        season = marker_season or 1
-    if not series:
-        return None
-    new = "%s - S%02dE%02d%s.%s" % (series, season, ep, rest, ext)
-    return new if new != name else None
-
-
-def _list_folder(folder_id):
-    """列出文件夹全部条目,返回 {id: name}。"""
-    out = {}
-    token = ""
-    for _ in range(10):
-        args = ["ls", folder_id, "-l", "200", "-F", "json"]
-        if token:
-            args += ["-t", token]
-        r = run_cli(args)
-        if r.returncode != 0:
-            raise RuntimeError((r.stderr or r.stdout).strip())
-        data = json.loads(r.stdout)
-        files = data.get("files") if isinstance(data, dict) else data
-        if not isinstance(files, list):
-            files = []
-        for f in files:
-            if not isinstance(f, dict):
-                continue
-            fid = f.get("id") or f.get("file_id")
-            name = f.get("name") or f.get("file_name")
-            if fid and name:
-                out[str(fid)] = str(name)
-        token = data.get("next_page_token") if isinstance(data, dict) else ""
-        if not token:
-            break
-    return out
-
-
-def wait_and_rename(task_ids, folder_id, before_ids):
-    """等本轮新建的任务全部结束,把目标文件夹里新增的文件标准化改名。
-
-    新增文件 = 完成后文件夹里 ID 不在 before_ids 中的条目;改名只改名称。
-    超时未完成的任务,其文件尚未出现,自然不会被改到,保留原名。
-    """
-    deadline = time.time() + RENAME_WAIT_SEC
-    pending = list(task_ids)
-    while pending and time.time() < deadline:
-        active = _list_task_ids("pending,running", ("pending", "running"))
-        pending = [t for t in pending if t in active]
-        if pending:
-            time.sleep(30)
-    if pending:
-        log("等待任务完成超时(%d 个未结束),已完成部分照常改名" % len(pending))
-    after = _list_folder(folder_id)
-    renamed = 0
-    for fid, name in after.items():
-        if fid in before_ids:
-            continue
-        new = standardize_name(name)
-        if not new:
-            continue
-        r = run_cli(["rename", fid, new, "-F", "json"])
-        if r.returncode == 0:
-            renamed += 1
-            log("云端改名: %s -> %s" % (name, new))
-        else:
-            log("云端改名失败(保留原名): %s (%s)"
-                % (name, (r.stderr or r.stdout).strip()[:200]))
-    if renamed:
-        log("云端改名完成: %d 个" % renamed)
-
-
 # ---------------- state ----------------
 
 def load_state():
@@ -478,13 +351,6 @@ def main():
     else:
         overflow = []
 
-    before_ids = None
-    if RENAME_CLOUD and not DRY_RUN and parent_id:
-        try:
-            before_ids = set(_list_folder(parent_id).keys())
-        except Exception as e:
-            log("改名准备失败(本轮跳过云端改名): %s" % e)
-    new_tids = []
     added, failed = 0, 0
     for it in to_add:
         try:
@@ -495,7 +361,6 @@ def main():
             tid = add_task(magnet, parent_id)
             if tid:
                 pending_tasks.append(tid)
-                new_tids.append(tid)
             seen.add(it["guid"])
             seen.add(key)
             added += 1
@@ -509,11 +374,6 @@ def main():
         pass  # 留待下次运行处理,不登记
     save_state(seen, pending_tasks)
     log("完成:新建 %d,失败 %d" % (added, failed))
-    if RENAME_CLOUD and not DRY_RUN and before_ids is not None and new_tids:
-        try:
-            wait_and_rename(new_tids, parent_id, before_ids)
-        except Exception as e:
-            log("云端改名步骤异常(不影响追番): %s" % e)
     if CLEAN_HISTORY and not DRY_RUN:
         try:
             n, remaining = cleanup_task_history(pending_tasks)
