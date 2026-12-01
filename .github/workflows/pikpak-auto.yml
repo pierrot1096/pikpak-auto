@@ -4,7 +4,7 @@ name: pikpak-auto
 # 也可在 Actions 页面手动点 "Run workflow" 立即触发一次
 on:
   schedule:
-    - cron: "7,37 * * * *"
+    - cron: "7,27,47 * * * *"
   workflow_dispatch:
 
 # 需要写权限把 seen.json(去重记录)提交回仓库
